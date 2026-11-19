@@ -144,7 +144,10 @@ impl Fixture {
             .env_remove("CARGO_BUILD_TARGET_DIR")
             .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
             .env_remove("CARGO_STEWARD_SLOT_FD")
-            .env_remove("CARGO_STEWARD_SLOT");
+            .env_remove("CARGO_STEWARD_SLOT")
+            .env_remove("CARGO_STEWARD_SLOT_PID")
+            .env_remove("_STEWARD_BUILD_SLOT")
+            .env_remove("_STEWARD_BUILD_HOLDER");
         cmd
     }
 
@@ -197,6 +200,50 @@ fn target_of(cmd: &mut Command) -> PathBuf {
 
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn regression_proxied_shim_explains_the_callers_environment() {
+    let fx = Fixture::new("link-target = true");
+    symlink(BIN, fx.bin.join("cargo-steward")).unwrap();
+    let args = [
+        "--color", "never", "steward", "shim", "explain", "--json", "--", "build",
+    ];
+    let explained = |output: Output| {
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let doc = explained(fx.run(&fx.repo, &args));
+    assert_eq!(doc["target_dir"]["routed"], true, "{doc}");
+    assert!(!fx.targets.exists());
+    assert!(!fx.tmps.exists());
+    assert!(fx.repo.join("target").symlink_metadata().is_err());
+    let doc = explained(
+        fx.proxy(&fx.repo, &args)
+            .env("CARGO_TARGET_DIR", &fx.targets)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(doc["target_dir"]["routed"], false, "{doc}");
+}
+
+#[test]
+fn regression_route_paths_share_one_build_limit() {
+    let fx = Fixture::new("");
+    let other = fx.root.join("other");
+    fs::create_dir(&other).unwrap();
+    let config = format!(
+        "[[routes]]\npath = {:?}\nadditional-paths = [{:?}]\nmax-builds = 3\n",
+        fx.repo, other
+    );
+    fs::write(fx.home.join("config.toml"), config).unwrap();
+    let slot = |dir| {
+        let output = fx.steward(dir, &["shim", "explain", "--json", "--", "build"]);
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(doc["build_slot"]["limit"], 3, "{doc}");
+        doc["build_slot"]["dir"].clone()
+    };
+    assert_eq!(slot(&fx.repo), slot(&other));
 }
 
 #[test]
@@ -370,6 +417,36 @@ fn waits_for_a_build_slot() {
             .join("main/debug/pfx")
             .is_file()
     );
+}
+
+#[test]
+fn build_slot_does_not_change_sccache_inputs() {
+    // A second slot lets a broken nested build finish and report the wrong holder.
+    let fx = Fixture::new("max-builds = 2\n");
+    let nested = fx.repo.join("nested");
+    write_crate(&nested, "nested");
+    fs::write(
+        nested.join("src/main.rs"),
+        r#"
+        fn main() {
+            println!("{}", env!("_STEWARD_BUILD_HOLDER"));
+        }
+    "#,
+    )
+    .unwrap();
+    fs::write(fx.repo.join("build.rs"), r#"
+        fn main() {
+            assert!(std::env::vars_os().all(|(name, _)| !name.to_string_lossy().starts_with("CARGO_STEWARD_SLOT")));
+            let holder = std::env::var("_STEWARD_BUILD_HOLDER").unwrap();
+            let child = std::process::Command::new("cargo")
+                .args(["run", "--quiet", "--offline", "--manifest-path", "nested/Cargo.toml",
+                       "--target-dir", "nested/target"])
+                .output().unwrap();
+            assert!(child.status.success(), "{child:?}");
+            assert_eq!(String::from_utf8(child.stdout).unwrap().trim(), holder);
+        }
+    "#).unwrap();
+    fx.run(&fx.repo, &["build", "--offline"]);
 }
 
 #[test]
